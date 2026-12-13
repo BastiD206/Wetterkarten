@@ -1,31 +1,45 @@
 #!/usr/bin/env python3
 """
-ICON-D2 (DWD, ~2,2 km) -> georeferenzierte PNG-Karten fuer die Wetter-App.
+ICON-D2 und ICON-D2-RUC (DWD, ~2,2 km) -> georeferenzierte PNG-Karten fuer die Wetter-App.
+
+Seit dem 30.11.2026 liefert der DWD diese Modelle nur noch im neuen Angebot
+    https://opendata.dwd.de/weather/nwp/v1/m/<modell>/p/<PARAMETER>/r/<LAUF>/s/<SCHRITT>.grib2
+und nur noch auf dem urspruenglichen ICON-Dreiecksgitter (kein regulaeres Lat/Lon-Gitter mehr, keine bz2-Dateien).
+Dieses Skript liest das Dreiecksgitter (Zellmittelpunkte CLAT/CLON) und rechnet es einmal pro Lauf auf ein
+Web-Mercator-Raster um (Mischung der 3 naechsten Zellen), danach wird jede Stunde nur noch indiziert und gefaerbt.
 
 Ablauf
-  1. Neuesten, vollstaendigen ICON-D2-Lauf auf opendata.dwd.de suchen
-  2. GRIB2-Dateien (regular-lat-lon) fuer alle Parameter/Stunden laden
-  3. Pro Stunde ein Bild rendern (Web-Mercator, glatt interpoliert, Paletten-PNG mit Transparenz)
+  1. Neuesten, vollstaendigen Lauf suchen (Verzeichnislisten, keine geratenen Dateinamen)
+  2. GRIB2-Dateien aller Parameter/Stunden laden
+  3. Dreiecksgitter -> Mercator-Raster, pro Stunde ein Paletten-PNG mit Transparenz
   4. manifest.json schreiben (Bounds, Farbskalen, Frames)
 
-Aufruf:   python pipeline/build_maps.py --out site/maps
-Optional: --steps 48 --scale 2.0 --workers 8
-Benoetigt: numpy, Pillow, eccodes (siehe requirements.txt)
+Aufruf:   python pipeline/build_maps.py --out site/maps                       (ICON-D2, 48 h)
+          python pipeline/build_maps.py --model icon-d2-ruc --out site/maps   (ICON-D2-RUC, stuendlich neu, 14 h)
+Optional: --steps 48 --px 0.01 --workers 8
+Benoetigt: numpy, scipy, Pillow, eccodes (siehe requirements.txt)
 """
 import argparse, bz2, json, math, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urljoin, unquote
 from urllib.request import Request, urlopen
 
 import numpy as np
 from PIL import Image
 import eccodes
+from scipy.spatial import cKDTree
 
-BASE = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
-RUN_HOURS = ["00", "03", "06", "09", "12", "15", "18", "21"]
-MIN_STEPS = 27          # ein Lauf gilt als "fertig", wenn alle Parameter mind. so viele Stunden haben
-UA = {"User-Agent": "gewitterblick-map-builder/1.0"}
+FEED = "https://opendata.dwd.de/weather/nwp/v1/m"
+UA = {"User-Agent": "gewitterblick-map-builder/2.0"}
+MODELS = {
+    # core: diese Parameter muessen fuer einen "fertigen" Lauf in mind. min_steps Stunden vorliegen
+    "icon-d2":     dict(title="ICON-D2",     core=["T_2M", "TOT_PREC", "CAPE_ML"], min_steps=27, max_step=48),
+    "icon-d2-ruc": dict(title="ICON-D2-RUC", core=["T_2M", "TOT_PREC"],            min_steps=12, max_step=14),
+}
+ALIAS = {"hpbl": ["HPBL", "MH"]}   # Parameter, die im neuen Angebot evtl. anders heissen (der erste vorhandene gilt)
 
 # Farbstops: (Anteil 0..1 zwischen min und max, "#RRGGBB" oder "#RRGGBBAA"); gamma<1 streckt kleine Werte.
 # Parameter, die der DWD nicht (mehr) liefert, werden automatisch uebersprungen.
@@ -122,6 +136,12 @@ PARAMS = {
                conv=lambda a: a*100, transparent_below=1, stops=SNOWPAL),
 }
 ALLVARS = sorted({v for p in PARAMS.values() for v in p["vars"] + p.get("opt", [])})
+candidates = lambda var: ALIAS.get(var, [var.upper()])
+
+
+# ---------------------------------------------------------------- Download / Verzeichnislisten
+class NotFound(RuntimeError):
+    pass
 
 
 def http_get(url, retries=3):
@@ -130,67 +150,144 @@ def http_get(url, retries=3):
         try:
             with urlopen(Request(url, headers=UA), timeout=60) as r:
                 return r.read()
+        except HTTPError as e:
+            if e.code in (403, 404, 410):          # "gibt es nicht": nicht wiederholen (frueher kostete das Minuten)
+                raise NotFound(f"HTTP {e.code}: {url}")
+            last = e
         except Exception as e:  # noqa
             last = e
-            time.sleep(1.5 * (i + 1))
+        time.sleep(1.5 * (i + 1))
     raise RuntimeError(f"GET fehlgeschlagen: {url}: {last}")
 
 
-def list_files(hh, var):
-    """Dateien eines Verzeichnisses -> {(run, step): url}. Namen werden per Regex gelesen, nicht geraten."""
-    url = f"{BASE}/{hh}/{var}/"
+HREF = re.compile(r'href="([^"?#]+)"')
+
+
+def list_dir(url):
+    """Unterverzeichnisse/Dateien einer Verzeichnisseite als absolute URLs (ohne Link zum uebergeordneten Ordner)."""
     html = http_get(url).decode("utf-8", "ignore")
-    out = {}
-    pat = re.compile(r'href="([^"]*regular-lat-lon_single-level_(\d{10})_(\d{3})_[^"]*?_' + re.escape(var) + r'\.grib2\.bz2)"')
-    for m in pat.finditer(html):
-        out[(m.group(2), int(m.group(3)))] = url + m.group(1).split("/")[-1]
+    out = []
+    for h in HREF.findall(html):
+        u = urljoin(url, h)
+        if u.startswith(url) and u != url and u not in out:
+            out.append(u)
     return out
 
 
-def find_latest_run():
+RUN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+STEP_RE = re.compile(r"PT(\d{3})H(\d{2})M")
+
+
+def run_dirs(model, param):
+    """Verfuegbare Laeufe eines Parameters: [(Lauf-Zeit als ISO-Text, Ordnername so wie in der Liste)], neueste zuerst."""
+    base = f"{FEED}/{model}/p/{param}/r/"
+    out = []
+    for u in list_dir(base):
+        seg = u[len(base):].strip("/")
+        if RUN_RE.match(unquote(seg)):
+            out.append((unquote(seg), seg))
+    return sorted(out, reverse=True)
+
+
+def step_files(model, param, run_seg):
+    """{Vorhersagestunde: URL} nur fuer volle Stunden (der DWD liefert teils auch Viertelstunden)."""
+    base = f"{FEED}/{model}/p/{param}/r/{run_seg}/s/"
+    out = {}
+    for u in list_dir(base):
+        m = STEP_RE.search(unquote(u.rsplit("/", 1)[-1]))
+        if m and int(m.group(2)) == 0 and u.endswith(".grib2"):
+            out[int(m.group(1))] = u
+    return out
+
+
+def find_latest_run(model):
     """Neuester Lauf, bei dem die Kernparameter komplett sind. Fehlende Zusatzparameter werden uebersprungen."""
-    CORE = ["t_2m", "tot_prec", "cape_ml"]
-    cands = []
-    for hh in RUN_HOURS:
-        files = {}
-        for v in ALLVARS:
+    cfg = MODELS[model]
+    try:
+        runs = run_dirs(model, cfg["core"][0])
+    except RuntimeError as e:
+        print("FEHLER beim Lesen der Laeufe:", e, file=sys.stderr)
+        try:
+            print("Vorhandene Parameter-Ordner:", [u.rstrip("/").rsplit("/", 1)[-1] for u in list_dir(f"{FEED}/{model}/p/")][:200], file=sys.stderr)
+        except Exception as e2:  # noqa
+            print("Auch die Parameterliste ist nicht lesbar:", e2, file=sys.stderr)
+        raise SystemExit(f"Kein {cfg['title']}-Lauf lesbar.")
+    print(f"  {len(runs)} Laeufe sichtbar, neuester: {runs[0][0] if runs else '-'}")
+    for run_iso, seg in runs[:12]:
+        counts = {}
+        for P in cfg["core"]:
             try:
-                files[v] = list_files(hh, v)
-            except Exception as e:
-                print(f"  {hh} UTC {v}: nicht verfuegbar", file=sys.stderr)
-        for run in set(r for f in files.values() for (r, _) in f):
-            n = lambda v: len([1 for (r, _) in files.get(v, {}) if r == run])
-            print(f"  Lauf {run}: t_2m {n('t_2m')} Stunden")
-            if all(n(v) >= MIN_STEPS for v in CORE):
-                cands.append((run, {v: {k: u for k, u in f.items() if k[0] == run} for v, f in files.items()}))
-    if not cands:
-        raise SystemExit("Kein vollstaendiger ICON-D2-Lauf gefunden.")
-    cands.sort(key=lambda c: c[0])
-    return cands[-1]
+                counts[P] = len(step_files(model, P, seg))
+            except RuntimeError:
+                counts[P] = 0
+        print(f"  Lauf {run_iso}: " + ", ".join(f"{p} {n} h" for p, n in counts.items()))
+        if all(n >= cfg["min_steps"] for n in counts.values()):
+            return run_iso, seg
+    raise SystemExit(f"Kein vollstaendiger {cfg['title']}-Lauf gefunden.")
 
 
-def read_grib(raw_bz2):
-    raw = bz2.decompress(raw_bz2)
+def collect_files(model, run_seg):
+    """Alle gebrauchten Parameter fuer den gewaehlten Lauf: {kleiner_name: {stunde: url}}."""
+    def one(var):
+        for name in candidates(var):
+            try:
+                f = step_files(model, name, run_seg)
+                if f:
+                    return var, f
+            except RuntimeError:
+                continue
+        return var, None
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(one, ALLVARS))
+    return {v: f for v, f in res if f}
+
+
+# ---------------------------------------------------------------- GRIB lesen
+def read_values(raw):
+    """Eine GRIB2-Datei (Dreiecksgitter, 1 Nachricht) -> 1D-Feld in Zellreihenfolge, fehlende Werte = NaN."""
+    if raw[:3] == b"BZh":
+        raw = bz2.decompress(raw)
+    if raw[:4] != b"GRIB":
+        raise RuntimeError("keine GRIB-Datei (" + repr(raw[:60]) + ")")
     gid = eccodes.codes_new_from_message(raw)
     try:
         eccodes.codes_set(gid, "missingValue", 1e20)
-        ni, nj = eccodes.codes_get(gid, "Ni"), eccodes.codes_get(gid, "Nj")
-        la1 = eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees")
-        la2 = eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees")
-        lo1 = eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees")
-        lo2 = eccodes.codes_get(gid, "longitudeOfLastGridPointInDegrees")
-        vals = eccodes.codes_get_values(gid).astype(np.float32).reshape(nj, ni)    # float32 spart Arbeitsspeicher
+        vals = eccodes.codes_get_values(gid).astype(np.float32)
     finally:
         eccodes.codes_release(gid)
     vals[vals > 1e19] = np.nan
-    if lo1 > 180: lo1 -= 360
-    if lo2 > 180: lo2 -= 360
-    if la1 > la2:                      # Norden zuerst -> auf Sueden zuerst drehen
-        vals = vals[::-1]
-        la1, la2 = la2, la1
-    return vals, (la1, la2, lo1, lo2)
+    return vals
 
 
+def load_native_grid(model, run_seg):
+    """Zellmittelpunkte (Grad) aus den CLAT/CLON-Dateien des Angebots."""
+    out = {}
+    for name in ("CLAT", "CLON"):
+        urls = None
+        for seg in (run_seg, None):
+            try:
+                s = seg
+                if s is None:                                   # Ersatz: neuester Lauf, in dem die Datei liegt
+                    s = run_dirs(model, name)[0][1]
+                lst = list_dir(f"{FEED}/{model}/p/{name}/r/{s}/s/")
+                urls = [u for u in lst if u.endswith(".grib2")]
+                if urls:
+                    break
+            except (RuntimeError, IndexError):
+                continue
+        if not urls:
+            raise SystemExit(f"Gitterdatei {name} nicht gefunden unter {FEED}/{model}/p/{name}/ - bitte Verzeichnis im Browser pruefen.")
+        out[name] = read_values(http_get(sorted(urls)[0])).astype(np.float64)
+    lat, lon = out["CLAT"], out["CLON"]
+    if np.nanmax(np.abs(lat)) <= 1.6:                           # Bogenmass -> Grad
+        lat, lon = np.degrees(lat), np.degrees(lon)
+    if lat.shape != lon.shape:
+        raise SystemExit("CLAT und CLON passen nicht zusammen.")
+    print(f"  Gitter: {lat.size} Zellen, Breite {lat.min():.2f}..{lat.max():.2f}, Laenge {lon.min():.2f}..{lon.max():.2f}")
+    return lat, lon
+
+
+# ---------------------------------------------------------------- Umrechnung Dreiecksgitter -> Mercator-Raster
 def mercator_y(lat_deg):
     return np.log(np.tan(np.pi / 4 + np.radians(lat_deg) / 2))
 
@@ -199,22 +296,46 @@ def inv_mercator_y(y):
     return np.degrees(2 * np.arctan(np.exp(y)) - np.pi / 2)
 
 
-def reproject(vals, extent, scale):
-    """Regulaeres Lat/Lon-Gitter -> Web-Mercator-Raster (bilinear, `scale`x hochskaliert)."""
-    la1, la2, lo1, lo2 = extent
-    nj, ni = vals.shape
-    w = int(round(ni * scale))
-    y0, y1 = mercator_y(la1), mercator_y(la2)
-    h = int(round(w * (y1 - y0) / np.radians(lo2 - lo1)))
-    ys = np.linspace(y1, y0, h)                       # Zeile 0 = Norden
-    lat = inv_mercator_y(ys)
-    fr = (lat - la1) / (la2 - la1) * (nj - 1)         # gebrochene Quellzeile
-    fc = np.linspace(0, ni - 1, w)                    # gebrochene Quellspalte
-    r0 = np.clip(np.floor(fr).astype(int), 0, nj - 2); tr = (fr - r0)[:, None]
-    c0 = np.clip(np.floor(fc).astype(int), 0, ni - 2); tc = (fc - c0)[None, :]
-    a = vals[r0][:, c0]; b = vals[r0][:, c0 + 1]
-    c = vals[r0 + 1][:, c0]; d = vals[r0 + 1][:, c0 + 1]
-    return (a * (1 - tc) + b * tc) * (1 - tr) + (c * (1 - tc) + d * tc) * tr
+def xyz(lat, lon):
+    la, lo = np.radians(lat), np.radians(lon)
+    return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], axis=-1)
+
+
+class Regridder:
+    """Einmal vorberechnet: fuer jeden Bildpunkt die 3 naechsten Gitterzellen samt Gewichten (1/Abstand)."""
+    def __init__(self, lat, lon, px_deg=0.01, max_km=6.0):
+        self.la1, self.la2, self.lo1, self.lo2 = float(lat.min()), float(lat.max()), float(lon.min()), float(lon.max())
+        w = int(round((self.lo2 - self.lo1) / px_deg))
+        y0, y1 = mercator_y(self.la1), mercator_y(self.la2)
+        h = int(round(w * (y1 - y0) / np.radians(self.lo2 - self.lo1)))
+        plat = inv_mercator_y(np.linspace(y1, y0, h))            # Zeile 0 = Norden
+        plon = np.linspace(self.lo1, self.lo2, w)
+        tree = cKDTree(xyz(lat, lon))
+        self.idx = np.empty((h, w, 3), dtype=np.int32)
+        self.w = np.empty((h, w, 3), dtype=np.float32)
+        self.far = np.empty((h, w), dtype=bool)
+        thr = max_km / 6371.0                                    # Sehnenlaenge auf der Einheitskugel ~ Bogenlaenge
+        step = max(1, 400000 // w)
+        for r in range(0, h, step):
+            pts = xyz(plat[r:r + step, None] + 0 * plon[None, :], plon[None, :] + 0 * plat[r:r + step, None])
+            d, i = tree.query(pts.reshape(-1, 3), k=3, workers=-1)
+            n = pts.shape[0]
+            d, i = d.reshape(n, w, 3), i.reshape(n, w, 3)
+            self.idx[r:r + n] = i
+            inv = 1.0 / (d + 1e-6)
+            self.w[r:r + n] = (inv / inv.sum(-1, keepdims=True)).astype(np.float32)
+            self.far[r:r + n] = d[..., 0] > thr
+        self.h, self.wd = h, w
+        print(f"  Raster: {w} x {h} Pixel")
+
+    def __call__(self, vals):
+        v = vals[self.idx]
+        ok = ~np.isnan(v)
+        ww = self.w * ok
+        s = ww.sum(-1)
+        out = (np.where(ok, v, 0) * ww).sum(-1) / np.where(s > 0, s, 1)
+        out[(s <= 0) | self.far] = np.nan
+        return out.astype(np.float32)
 
 
 def hex_rgba(s):
@@ -241,7 +362,7 @@ def build_palette(cfg):
 def render(grid, cfg, pal, path):
     lo, hi = cfg["min"], cfg["max"]
     idx = np.clip((grid - lo) / (hi - lo), 0, 1) ** cfg.get("gamma", 1) * 254 + 1
-    idx = np.rint(idx).astype(np.uint8)
+    idx = np.rint(np.nan_to_num(idx, nan=0)).astype(np.uint8)
     hide = np.isnan(grid)
     if "transparent_below" in cfg:
         hide |= grid < cfg["transparent_below"]
@@ -254,22 +375,29 @@ def render(grid, cfg, pal, path):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="icon-d2", choices=sorted(MODELS))
     ap.add_argument("--out", default="site/maps")
-    ap.add_argument("--steps", type=int, default=48)
-    ap.add_argument("--scale", type=float, default=2.0)
+    ap.add_argument("--steps", type=int, default=None)
+    ap.add_argument("--px", type=float, default=0.01, help="Grad pro Bildpunkt (0.01 = ca. 1 km)")
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
+    mcfg = MODELS[args.model]
+    max_step = args.steps if args.steps is not None else mcfg["max_step"]
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
-    print("Suche neuesten ICON-D2-Lauf ...")
-    run, files = find_latest_run()
-    run_dt = datetime.strptime(run, "%Y%m%d%H").replace(tzinfo=timezone.utc)
-    print("Verwende Lauf", run)
-    manifest = {"model": "ICON-D2", "resolution_km": 2.2,
+    print(f"Suche neuesten {mcfg['title']}-Lauf ...")
+    run_iso, run_seg = find_latest_run(args.model)
+    run_dt = datetime.fromisoformat(run_iso).replace(tzinfo=timezone.utc)
+    print("Verwende Lauf", run_iso)
+    files = collect_files(args.model, run_seg)
+    print("Parameter im Angebot:", ", ".join(sorted(files)))
+    lat, lon = load_native_grid(args.model, run_seg)
+    regrid = Regridder(lat, lon, args.px)
+    manifest = {"model": mcfg["title"], "resolution_km": 2.2, "feed": "v1",
                 "run": run_dt.isoformat().replace("+00:00", "Z"),
                 "generated": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                "bounds": None, "params": {}}
-    cache = {}                                   # (var, step) -> Gitter; mehrere Karten nutzen dieselbe Variable
+                "bounds": [[regrid.la1, regrid.lo1], [regrid.la2, regrid.lo2]], "params": {}}
+    cache = {}                                   # (var, step) -> Feld; mehrere Karten nutzen dieselbe Variable
     left = {}                                    # wie viele Karten brauchen die Variable noch? (danach Speicher freigeben)
     for c in PARAMS.values():
         for v in c["vars"] + c.get("opt", []):
@@ -277,8 +405,10 @@ def main():
 
     def load(var, step):
         if (var, step) not in cache:
-            vals, ext = read_grib(http_get(files[var][(run, step)]))
-            cache[(var, step)] = (vals, ext)
+            vals = read_values(http_get(files[var][step]))
+            if vals.size != lat.size:
+                raise RuntimeError(f"{var} Stunde {step}: {vals.size} Werte, Gitter hat {lat.size} Zellen")
+            cache[(var, step)] = vals
         return cache[(var, step)]
 
     def release(varlist):
@@ -289,32 +419,32 @@ def main():
                     cache.pop(k, None)
 
     for key, cfg in PARAMS.items():
-        if any(v not in files or not any(r == run for (r, _) in files[v]) for v in cfg["vars"]):
+        if any(v not in files for v in cfg["vars"]):
             print(f"[{key}] uebersprungen (nicht im DWD-Angebot)")
             release(cfg["vars"] + cfg.get("opt", []))
             continue
         # Zusatzvariablen (fuer das Auffuellen fehlender Werte) nur nutzen, wenn alle da sind
-        use_opt = bool(cfg.get("opt")) and all(v in files and any(r == run for (r, _) in files[v]) for v in cfg["opt"])
+        use_opt = bool(cfg.get("opt")) and all(v in files for v in cfg["opt"])
         allv = cfg["vars"] + (cfg["opt"] if use_opt else [])
-        steps = sorted(s for (r, s) in files[cfg["vars"][0]] if s <= args.steps)
-        steps = [s for s in steps if all((run, s) in files[v] for v in allv)]
+        steps = sorted(s for s in files[cfg["vars"][0]] if s <= max_step)
+        steps = [s for s in steps if all(s in files[v] for v in allv)]
+        if not steps:
+            print(f"[{key}] uebersprungen (keine passenden Stunden)")
+            release(cfg["vars"] + cfg.get("opt", []))
+            continue
         print(f"[{key}] {len(steps)} Stunden" + (" (mit Auffuellen unter dem Gelaende)" if use_opt else ""))
         with ThreadPoolExecutor(args.workers) as ex:   # Downloads parallel vorab
-            list(ex.map(lambda sv: load(sv[1], sv[0]) if (sv[1], sv[0]) not in cache else None,
-                        [(s, v) for s in steps for v in allv]))
+            list(ex.map(lambda sv: load(sv[1], sv[0]), [(s, v) for s in steps for v in allv]))
         (out / key).mkdir(exist_ok=True)
         pal = build_palette(cfg); prev = None; frames = []
         for s in steps:
             arrs = [load(v, s) for v in allv]
-            extent = arrs[0][1]
-            if manifest["bounds"] is None:
-                manifest["bounds"] = [[extent[0], extent[2]], [extent[1], extent[3]]]
             if "comb" in cfg:
-                vals = cfg["comb"](*[a[0] for a in arrs])
+                vals = cfg["comb"](*arrs)
             else:
-                vals = arrs[0][0]
+                vals = arrs[0]
                 if use_opt and cfg.get("fill"):
-                    vals = cfg["fill"](vals, *[a[0] for a in arrs[1:]])
+                    vals = cfg["fill"](vals, *arrs[1:])
                 if cfg.get("hourly_diff"):
                     cur = vals
                     if s == 0 or prev is None:
@@ -324,7 +454,7 @@ def main():
                     vals = cfg["conv"](vals)
             if s == 0 and cfg.get("skip_step0"):
                 continue
-            render(reproject(vals, extent, args.scale), cfg, pal, out / key / f"{s:03d}.png")
+            render(regrid(vals), cfg, pal, out / key / f"{s:03d}.png")
             valid = run_dt + timedelta(hours=s)
             frames.append({"step": s, "valid": valid.isoformat().replace("+00:00", "Z"), "file": f"{key}/{s:03d}.png"})
         manifest["params"][key] = {"title": cfg["title"], "unit": cfg["unit"], "min": cfg["min"], "max": cfg["max"],
@@ -332,6 +462,8 @@ def main():
                                    "stops": cfg["stops"], "frames": frames}
         release(cfg["vars"] + cfg.get("opt", []))                         # Speicher freigeben
 
+    if not manifest["params"]:
+        raise SystemExit("Keine einzige Karte erzeugt - Angebot des DWD pruefen.")
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")))
     print("Fertig:", out / "manifest.json")
 
